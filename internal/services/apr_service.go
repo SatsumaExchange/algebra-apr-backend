@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -54,16 +55,29 @@ func (s *APRService) UpdateAllAPR(networkID uint) error {
 
 	logger.Logger.Info("Starting full APR update", zap.String("network", network.Title))
 
+	// Preferred source for pool APR: the pool-stats cache, built from onchain
+	// swap logs. The analytics subgraph's day fees are stale or zero on Citrea
+	// (and the subgraph itself has been unavailable), so when a stats URL is
+	// configured it wins outright and the subgraph is used only for farmings.
+	poolStatsUsed := false
+	if network.PoolStatsURL != "" {
+		if err := s.updatePoolsAPRFromStats(network); err != nil {
+			logger.Logger.Error("Failed to update pools APR from pool stats", zap.Error(err))
+		} else {
+			poolStatsUsed = true
+		}
+	}
+
 	// Get all pools in one request
 	pools, err := s.getAllPools(analyticsClient)
 	if err != nil {
-		return fmt.Errorf("failed to get pools: %w", err)
+		return subgraphDegraded(poolStatsUsed, "pools", err)
 	}
 
 	// Get pool day data for yesterday
 	poolDayDatas, err := s.getPoolDayDatas(analyticsClient)
 	if err != nil {
-		return fmt.Errorf("failed to get pool day data: %w", err)
+		return subgraphDegraded(poolStatsUsed, "pool day data", err)
 	}
 
 	// Create map for quick lookup of pool fees
@@ -75,7 +89,7 @@ func (s *APRService) UpdateAllAPR(networkID uint) error {
 	// Get all positions in one request
 	positions, err := s.getAllPositions(analyticsClient)
 	if err != nil {
-		return fmt.Errorf("failed to get positions: %w", err)
+		return subgraphDegraded(poolStatsUsed, "positions", err)
 	}
 
 	positionsById := make(map[string]types.Position, len(positions))
@@ -86,13 +100,13 @@ func (s *APRService) UpdateAllAPR(networkID uint) error {
 	// Get all eternal farmings
 	farmings, err := s.getAllEternalFarmings(farmingClient)
 	if err != nil {
-		return fmt.Errorf("failed to get eternal farmings: %w", err)
+		return subgraphDegraded(poolStatsUsed, "eternal farmings", err)
 	}
 
 	// Get all farming positions in one request
 	allFarmingDeposits, err := s.getAllFarmingDeposits(farmingClient)
 	if err != nil {
-		return fmt.Errorf("failed to get farming positions: %w", err)
+		return subgraphDegraded(poolStatsUsed, "farming positions", err)
 	}
 
 	// Get all reward tokens info
@@ -113,7 +127,7 @@ func (s *APRService) UpdateAllAPR(networkID uint) error {
 	if len(addresses) > 0 {
 		tokensList, err := s.getTokens(analyticsClient, addresses)
 		if err != nil {
-			return fmt.Errorf("failed to get tokens: %w", err)
+			return subgraphDegraded(poolStatsUsed, "tokens", err)
 		}
 		rewardTokens = make(map[string]types.Token)
 		for _, token := range tokensList {
@@ -129,14 +143,16 @@ func (s *APRService) UpdateAllAPR(networkID uint) error {
 	)
 
 	// Now process all calculations with the fetched data
-	err = s.processPoolsAPR(pools, positions, poolFeesMap, networkID)
-	if err != nil {
-		logger.Logger.Error("Failed to process pools APR", zap.Error(err))
-	}
+	if !poolStatsUsed {
+		err = s.processPoolsAPR(pools, positions, poolFeesMap, networkID)
+		if err != nil {
+			logger.Logger.Error("Failed to process pools APR", zap.Error(err))
+		}
 
-	err = s.processPoolsMaxAPR(pools, positions, poolFeesMap, networkID)
-	if err != nil {
-		logger.Logger.Error("Failed to process pools max APR", zap.Error(err))
+		err = s.processPoolsMaxAPR(pools, positions, poolFeesMap, networkID)
+		if err != nil {
+			logger.Logger.Error("Failed to process pools max APR", zap.Error(err))
+		}
 	}
 
 	err = s.processFarmingsAPR(farmings, allFarmingDeposits, positionsById, rewardTokens, networkID)
@@ -151,6 +167,86 @@ func (s *APRService) UpdateAllAPR(networkID uint) error {
 
 	logger.Logger.Info("Completed full APR update", zap.String("network", network.Title))
 	return nil
+}
+
+// subgraphDegraded decides whether a failed subgraph fetch sinks the whole
+// update. Once pool-stats APR has been written, a dead subgraph only costs us
+// the farming numbers, so the run is degraded rather than failed.
+func subgraphDegraded(poolStatsUsed bool, source string, err error) error {
+	if poolStatsUsed {
+		logger.Logger.Warn("Subgraph unavailable, keeping pool-stats APR and skipping subgraph-derived data",
+			zap.String("source", source), zap.Error(err))
+		return nil
+	}
+	return fmt.Errorf("failed to get %s: %w", source, err)
+}
+
+// updatePoolsAPRFromStats derives pool APR by annualising the trailing-24h USD
+// fees against USD TVL, the same formula the subgraph path uses. There is no
+// position-level data here, so there is no concentration multiplier to apply
+// and max APR is reported equal to the average.
+func (s *APRService) updatePoolsAPRFromStats(network models.Network) error {
+	stats, err := client.FetchPoolStats(network.PoolStatsURL)
+	if err != nil {
+		return err
+	}
+
+	if len(stats.Pools) == 0 {
+		return fmt.Errorf("pool stats returned no pools")
+	}
+
+	if stats.UpdatedAt > 0 {
+		if age := time.Since(time.Unix(stats.UpdatedAt, 0)); age > 24*time.Hour {
+			logger.Logger.Warn("Pool stats are stale", zap.Duration("age", age))
+		}
+	}
+
+	updated := 0
+	for address, entry := range stats.Pools {
+		address = strings.ToLower(address)
+
+		tvl, _ := strconv.ParseFloat(entry.TVLUSD, 64)
+		fees, _ := strconv.ParseFloat(entry.FeesUSD24h, 64)
+
+		apr := 0.0
+		if tvl > 0 {
+			apr = (fees * 365 / tvl) * 100
+		}
+
+		pool := s.findOrCreatePoolByAddress(address, network.ID)
+		pool.LastAPR = &apr
+		pool.MaxAPR = &apr
+
+		if err := s.db.Save(&pool).Error; err != nil {
+			logger.Logger.Error("Failed to save pool APR from stats",
+				zap.String("pool", address), zap.Error(err))
+			continue
+		}
+		updated++
+	}
+
+	logger.Logger.Info("Updated pools APR from pool stats",
+		zap.String("network", network.Title),
+		zap.Int("pools", updated),
+		zap.Int64("stats_updated_at", stats.UpdatedAt))
+
+	return nil
+}
+
+// findOrCreatePoolByAddress is the pool-stats counterpart of findOrCreatePool:
+// the stats cache carries no token metadata, so a new row is titled by address.
+func (s *APRService) findOrCreatePoolByAddress(address string, networkID uint) models.Pool {
+	var pool models.Pool
+	if err := s.db.Where("address = ? AND network_id = ?", address, networkID).First(&pool).Error; err != nil {
+		pool = models.Pool{
+			Title:     address,
+			Address:   address,
+			NetworkID: networkID,
+		}
+		s.db.Create(&pool)
+	}
+
+	return pool
 }
 
 // Process pools APR calculation

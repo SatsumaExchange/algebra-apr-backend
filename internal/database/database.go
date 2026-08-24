@@ -33,6 +33,7 @@ func ImportNetwork(db *gorm.DB, networkConfig config.Network) error {
 			AnalyticsSubgraphURL: networkConfig.AnalyticsSubgraphURL,
 			FarmingSubgraphURL:   networkConfig.FarmingSubgraphURL,
 			APIKey:               networkConfig.APIKey,
+			PoolStatsURL:         networkConfig.PoolStatsURL,
 		}
 		if err := db.Create(&network).Error; err != nil {
 			return err
@@ -43,6 +44,7 @@ func ImportNetwork(db *gorm.DB, networkConfig config.Network) error {
 		network.AnalyticsSubgraphURL = networkConfig.AnalyticsSubgraphURL
 		network.FarmingSubgraphURL = networkConfig.FarmingSubgraphURL
 		network.APIKey = networkConfig.APIKey
+		network.PoolStatsURL = networkConfig.PoolStatsURL
 		if err := db.Save(&network).Error; err != nil {
 			return err
 		}

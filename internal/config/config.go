@@ -33,6 +33,10 @@ type Network struct {
 	AnalyticsSubgraphURL string `mapstructure:"analytics_subgraph_url"`
 	FarmingSubgraphURL   string `mapstructure:"subgraph_farming_url"`
 	APIKey               string `mapstructure:"api_key"`
+	// PoolStatsURL is an optional pool-stats cache (24h volume/fees/TVL in USD,
+	// derived from onchain swap logs). When set it is the source of pool APR
+	// and the analytics subgraph is used only for farming data.
+	PoolStatsURL string `mapstructure:"pool_stats_url"`
 }
 
 func (db *DBConfig) GetDSN() string {

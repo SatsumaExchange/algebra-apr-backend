@@ -1,2 +1,0 @@
-web: cmd
-release: migrate

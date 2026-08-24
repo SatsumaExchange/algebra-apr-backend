@@ -34,11 +34,22 @@ func NewScheduler(db *gorm.DB, cfg *config.Config, aprService *services.APRServi
 func (s *Scheduler) Start() {
 	logger.Logger.Info("Starting scheduler...", zap.Int("apr_update_minutes", s.config.APRUpdateMinutes))
 
-	// Schedule unified APR update task
-	s.scheduler.Every(s.config.APRUpdateMinutes).Minutes().Do(s.updateAllAPR)
+	// Schedule unified APR update task.
+	// Heroku cycles dynos at least once every 24h (and on every deploy/config
+	// change), which resets an Every(N).Minutes() timer -- a 1440-minute job
+	// would rarely survive long enough to fire. Anchor daily runs to a
+	// wall-clock time instead, so a restart just recomputes the next occurrence.
+	if s.config.APRUpdateMinutes >= 1440 {
+		s.scheduler.Every(1).Day().At("00:30").Do(s.updateAllAPR)
+	} else {
+		s.scheduler.Every(s.config.APRUpdateMinutes).Minutes().Do(s.updateAllAPR)
+	}
 
 	// Start the scheduler
 	s.scheduler.StartAsync()
+
+	// Refresh once on boot so a fresh deploy serves data without waiting a day
+	go s.updateAllAPR()
 }
 
 func (s *Scheduler) Stop() {

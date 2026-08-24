@@ -16,6 +16,7 @@ type Network struct {
 	AnalyticsSubgraphURL string `json:"analytics_subgraph_url" gorm:"not null"`
 	FarmingSubgraphURL   string `json:"farming_subgraph_url" gorm:"not null"`
 	APIKey               string `json:"api_key" gorm:"size:255"`
+	PoolStatsURL         string `json:"pool_stats_url" gorm:"size:512"`
 }
 
 type Pool struct {

@@ -4,4 +4,4 @@ build:
 release:
   image: web
   command:
-    - ./migrate
+    - cd /app && ./migrate up

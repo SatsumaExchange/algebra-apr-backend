@@ -36,5 +36,22 @@ func GetMigrations() []*gormigrate.Migration {
 				return tx.Migrator().DropTable(&models.Farming{})
 			},
 		},
+		{
+			ID: "202608240004_add_pool_stats_url_to_networks",
+			Migrate: func(tx *gorm.DB) error {
+				// Guarded both ways: on a fresh database the create-table
+				// migration above already builds this column from the model.
+				if tx.Migrator().HasColumn(&models.Network{}, "PoolStatsURL") {
+					return nil
+				}
+				return tx.Migrator().AddColumn(&models.Network{}, "PoolStatsURL")
+			},
+			Rollback: func(tx *gorm.DB) error {
+				if !tx.Migrator().HasColumn(&models.Network{}, "PoolStatsURL") {
+					return nil
+				}
+				return tx.Migrator().DropColumn(&models.Network{}, "PoolStatsURL")
+			},
+		},
 	}
 }
